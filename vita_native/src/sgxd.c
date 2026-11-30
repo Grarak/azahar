@@ -145,6 +145,19 @@ static void shellcdram_free(int written);
 static void shell_take(void);           // shell.c
 static void shell_give(void);
 static SceUID sgxd_mutex = -1;
+
+// The owner's death, seen before its exit event. A process that dies holding the GPU never gets
+// that far: its teardown waits at SceGpu's gate, which only the release opens, and the release
+// would come from the exit event, after the teardown. The console hangs with the shell's GPU work
+// at the gate too. So a thread of ours watches the owner while it holds the GPU: once it has made
+// no sgxd call for SGXD_DEATH_SILENT_US and each of its threads is suspended (the kill suspends
+// them all first), the GPU is released as the exit event would have.
+static volatile uint32_t sgxd_last_call;
+static SceUID sgxd_death_thread = -1;
+static volatile int sgxd_death_stop;
+#define SGXD_DEATH_POLL_US 250000u
+#define SGXD_DEATH_SILENT_US 1000000u
+static void sgxd_death_watch_start(void);
 static SceUID sgxd_sysevent_uid = -1;
 
 static sgxd_sysevent_fn sgxd_gpu_sysevent;
@@ -901,6 +914,7 @@ static int sgxd_enter_gated(int gated) {
         ksceKernelLockMutex(sgxd_mutex, 1, NULL);
         if (!gated || !sgxd_gate_closed || ksceKernelGetProcessId() != sgxd_owner ||
             ksceKernelGetThreadId() == sgxd_resume_thread) {
+            sgxd_last_call = ksceKernelGetSystemTimeLow();
             return 0;
         }
         ksceKernelUnlockMutex(sgxd_mutex, 1);
@@ -956,6 +970,7 @@ static int sgxd_take_locked(SgxdInfo *info) {
     if (azahar_proc_handler < 0) {
         azahar_proc_handler = ksceKernelRegisterProcEventHandler("azaharnative", &azahar_proc_events, 0);
     }
+    sgxd_death_watch_start();
     // A first take starts with no GPU mappings. A take after a suspend (LOST) keeps them: the
     // directory and the pages stayed in RAM, and the start sequence programs the directory
     // again (docs/sgxd/takeover.md). Freed at release.
@@ -1129,6 +1144,71 @@ static void sgxd_on_proc_gone(SceUID pid) {
         sgxd_release_locked();
     }
     ksceKernelUnlockMutex(sgxd_mutex, 1);
+}
+
+// Each of `pid`'s threads suspended, as a kill leaves them before the process is torn down. The
+// list gives the first threads only (16 of them), which the kill suspends as it does the rest.
+static int sgxd_all_suspended(SceUID pid) {
+    SceUID ids[32];
+    int copied = 0;
+    if (ksceKernelGetThreadIdList(pid, ids, 32, &copied) <= 0 || copied <= 0) {
+        return 0;
+    }
+    for (int i = 0; i < copied && i < 32; i++) {
+        SceKernelThreadInfo info;
+        info.size = sizeof(info);
+        if (ksceKernelGetThreadInfo(ids[i], &info) >= 0 && !(info.status & SCE_THREAD_SUSPENDED)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sgxd_death_watch(SceSize args, void *argp) {
+    (void)args;
+    (void)argp;
+    while (!sgxd_death_stop) {
+        ksceKernelDelayThread(SGXD_DEATH_POLL_US);
+        const SceUID owner = sgxd_owner;
+        if (sgxd_state != SGXD_OWNED || owner < 0 ||
+            ksceKernelGetSystemTimeLow() - sgxd_last_call < SGXD_DEATH_SILENT_US ||
+            !sgxd_all_suspended(owner)) {
+            continue;
+        }
+        ksceKernelLockMutex(sgxd_mutex, 1, NULL);
+        if (sgxd_owner == owner && sgxd_state == SGXD_OWNED) {
+            SGXD_LOG("owner %08x dying with the GPU: released for its teardown\n", owner);
+            sgxd_release_locked();
+        }
+        ksceKernelUnlockMutex(sgxd_mutex, 1);
+    }
+    return 0;
+}
+
+// Started with the first take, ended at module_stop.
+static void sgxd_death_watch_start(void) {
+    if (sgxd_death_thread >= 0) {
+        return;
+    }
+    sgxd_death_stop = 0;
+    const SceUID thread =
+        ksceKernelCreateThread("SceSgxdDeathWatch", sgxd_death_watch, 0x40, 0x1000, 0, 0, NULL);
+    if (thread < 0) {
+        SGXD_LOG("death watch thread: %08x\n", (uint32_t)thread);
+        return;
+    }
+    sgxd_death_thread = thread;
+    ksceKernelStartThread(thread, 0, NULL);
+}
+
+static void sgxd_death_watch_end(void) {
+    if (sgxd_death_thread < 0) {
+        return;
+    }
+    sgxd_death_stop = 1;
+    ksceKernelWaitThreadEnd(sgxd_death_thread, NULL, NULL);
+    ksceKernelDeleteThread(sgxd_death_thread);
+    sgxd_death_thread = -1;
 }
 
 // sgxdDump's layout: SceGpuEs4's two register lists, read now. Header words 2-9 are the

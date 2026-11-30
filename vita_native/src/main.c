@@ -337,6 +337,7 @@ int module_stop(SceSize argc, const void *args) {
                          sgxd_state);
         return SCE_KERNEL_STOP_CANCEL;
     }
+    sgxd_death_watch_end();
     klog_stop();
     buswatch_release();
     if (azahar_proc_handler >= 0) {
