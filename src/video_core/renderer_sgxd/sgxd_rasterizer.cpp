@@ -1415,6 +1415,44 @@ bool RasterizerSgxd::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig
     const SgxdBackend::PictureFormat screen_format =
         out_format.bytes == 2 ? PictureFormatFor(ColorFormatOf(config.output_format))
                               : SgxdBackend::PictureFormat{};
+    // On real 3DS hardware the display transfer walks sequentially, so an in-place downscale
+    // (like SMT IV's bloom chain) never clobbers unread input. On SGX543's 4-core TBDR, 32x32
+    // tiles finish out of order and overwrite unread input rows with PBE output, producing
+    // tile-sized garbage squares. Snapshot the source into a scratch range via PTLA first so
+    // the transfer pass reads disjoint memory, fully async in GPU queue order.
+    SgxdBackend::Data overlap_scratch{};
+    PAddr src_gpu = input;
+    if (!from_picture && input < output + bytes && output < input + in_bytes) {
+        if (backend.InPass()) {
+            EndPass("an overlapping display transfer");
+        }
+        overlap_scratch = backend.AllocTexture(in_bytes);
+        backend.RenderBefore(input, input + in_bytes, "an overlapping display transfer");
+        DEBUG_ASSERT(input % 4 == 0 && in_bytes % 4 == 0);
+        constexpr u32 RowPixels = 4096;
+        const u32 words = in_bytes / 4;
+        const SgxdPtlaCopy copy{input,
+                                overlap_scratch.gpu,
+                                SGXD_PTLA_8888,
+                                RowPixels * 4,
+                                RowPixels,
+                                words / RowPixels,
+                                words % RowPixels,
+                                0};
+        char failed[160];
+        [[maybe_unused]] const int copied =
+            sgxd_ptla_copy(&copy, nullptr, failed, sizeof(failed));
+#ifdef VITA_DIAGNOSTICS
+        if (copied != 0) {
+            LOG_CRITICAL(Render, "sgxd: AccelerateDisplayTransfer {}: overlap copy: {}", describe(),
+                         failed);
+            backend.Stopped("a failed overlap display transfer copy");
+        }
+#endif
+        DEBUG_ASSERT_MSG(copied == 0, "sgxd: AccelerateDisplayTransfer {}: overlap copy: {}",
+                         describe(), failed);
+        src_gpu = overlap_scratch.gpu;
+    }
     if (to_screen_picture) {
     } else if (from_picture) {
         const Upscaled& u = *from_picture;
@@ -1439,8 +1477,8 @@ bool RasterizerSgxd::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig
         }
         const ColourBuffer target{output, width, height, ColorFormatOf(config.output_format),
                                   out_format.bytes};
-        const SgxdBackend::UntileSource source{input,  in_width, in_height, f.bits,
-                                               f.code, f.swizzle, 0};
+        const SgxdBackend::UntileSource source{src_gpu, in_width, in_height, f.bits,
+                                               f.code,  f.swizzle, 0};
         if (linear_in) {
             backend.TransferLinearToTiled(PicaTargetFor(target, "a linear display transfer"),
                                           source, config.flip_vertically != 0, &ta_us, &d3_us);
@@ -1449,9 +1487,12 @@ bool RasterizerSgxd::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig
                                            source, scale_x, scale_y, &ta_us, &d3_us);
         }
     } else {
-        backend.TransferFromGuest({input, in_width, in_height, f.bits, f.code, f.swizzle, 0},
+        backend.TransferFromGuest({src_gpu, in_width, in_height, f.bits, f.code, f.swizzle, 0},
                                   output, width, height, out_format.pack, &ta_us, &d3_us, scale_x,
                                   scale_y, config.flip_vertically != 0);
+    }
+    if (overlap_scratch.gpu != 0) {
+        backend.FreeTexture(overlap_scratch, in_bytes);
     }
 #ifdef VITA_DIAGNOSTICS
     PerflogTransfer(input, in_width, in_height, output, width, height, scale_x, scale_y, ta_us,
